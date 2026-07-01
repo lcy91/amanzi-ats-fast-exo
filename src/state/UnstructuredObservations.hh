@@ -64,6 +64,9 @@ class UnstructuredObservations : public Utils::IOEvent {
  private:
   // NOTE: this should only be called on one rank
   void InitFile_(const Teuchos::Ptr<const State>& S);
+  void UpdateObservations_(const Teuchos::Ptr<State>& S,
+                           std::vector<double>& observation,
+                           bool time_integrated_only);
   void Write_(double time, const std::vector<double>& obs);
 
  private:

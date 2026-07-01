@@ -98,6 +98,7 @@ variable and/or mesh do not exist on this process.
 #define AMANZI_OBSERVABLE_HH_
 
 #include <limits>
+#include <vector>
 
 #include "Teuchos_ParameterList.hpp"
 #include "Teuchos_RCP.hpp"
@@ -117,6 +118,12 @@ class State;
 class Observable {
  public:
   static const double nan;
+
+  enum class ParallelReduction {
+    SUM,
+    MINIMUM,
+    MAXIMUM
+  };
 
   Observable(Teuchos::ParameterList& plist);
   Observable(const Comm_ptr_type& comm, Teuchos::ParameterList& plist)
@@ -140,9 +147,16 @@ class Observable {
   bool is_time_integrated() { return time_integrated_; }
   int get_num_vectors() { return (dof_ >= 0) ? 1 : num_vectors_; }
   int get_degree_of_freedom() { return dof_; }
+  ParallelReduction get_parallel_reduction() const;
+  int get_reduction_size() { return get_num_vectors() + 1; }
 
   void Setup(const Teuchos::Ptr<State>& S);
   void FinalizeStructure(const Teuchos::Ptr<State>& S);
+  bool UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value);
+  void UpdateGlobal(const Teuchos::Ptr<State>& S,
+                    const std::vector<double>& value,
+                    std::vector<double>& data,
+                    int start_loc);
   void Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int start_loc);
 
  protected:

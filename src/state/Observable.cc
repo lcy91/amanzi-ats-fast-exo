@@ -270,17 +270,21 @@ Observable::FinalizeStructure(const Teuchos::Ptr<State>& S)
 }
 
 
-void
-Observable::Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int start_loc)
+Observable::ParallelReduction
+Observable::get_parallel_reduction() const
 {
-  // if we don't have a communicator, we do not participate, so leave the value at NaN
-  if (comm_ == Teuchos::null) return;
+  if (reduction_ == "minimum") return ParallelReduction::MINIMUM;
+  if (reduction_ == "maximum") return ParallelReduction::MAXIMUM;
+  return ParallelReduction::SUM;
+}
 
-  // deal with the time integrated case for the first observation
+
+bool
+Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value)
+{
   if (time_integrated_ && std::isnan(old_time_)) {
-    for (int i = 0; i != get_num_vectors() ; ++i) data[start_loc + i] = 0.;
     old_time_ = S->get_time();
-    return;
+    return false;
   }
 
   // from this point forward, has_data_ may be true or false, but we know that
@@ -288,7 +292,6 @@ Observable::Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int 
   // with the case of an observation not on comm's rank 0, but must be
   // communicated to rank 0 to write.  We do know that get_num_vectors() is valid though.
   AMANZI_ASSERT(get_num_vectors() >= 0);
-  std::vector<double> value;
   if (reduction_ == "minimum") {
     value.resize(get_num_vectors() + 1, 1.e20);
   } else if (reduction_ == "maximum") {
@@ -420,13 +423,19 @@ Observable::Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int 
       }
     }
   }
+  return true;
+}
 
-  // syncronize the result across all processes on the provided comm
+
+void
+Observable::UpdateGlobal(const Teuchos::Ptr<State>& S,
+                         const std::vector<double>& global_value,
+                         std::vector<double>& data,
+                         int start_loc)
+{
+  std::vector<double> value(global_value);
   if (reduction_ == "point" || reduction_ == "integral" || reduction_ == "average" ||
       reduction_ == "extensive integral") {
-    std::vector<double> global_value(value);
-    comm_->SumAll(value.data(), global_value.data(), value.size());
-
     if (global_value[get_num_vectors()] > 0) {
       if (reduction_ == "point" || reduction_ == "average") {
         for (int i = 0; i != get_num_vectors(); ++i) {
@@ -443,12 +452,8 @@ Observable::Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int 
       }
     }
   } else if (reduction_ == "minimum") {
-    std::vector<double> global_value(value);
-    comm_->MinAll(value.data(), global_value.data(), value.size() - 1);
     value = global_value;
   } else if (reduction_ == "maximum") {
-    std::vector<double> global_value(value);
-    comm_->MaxAll(value.data(), global_value.data(), value.size() - 1);
     value = global_value;
   } else {
     AMANZI_ASSERT(false);
@@ -467,6 +472,40 @@ Observable::Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int 
       data[start_loc + i] *= dt;
     }
   }
+}
+
+
+void
+Observable::Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int start_loc)
+{
+  // if we don't have a communicator, we do not participate, so leave the value at NaN
+  if (comm_ == Teuchos::null) return;
+
+  std::vector<double> value;
+  if (!UpdateLocal(S, value)) {
+    if (time_integrated_) {
+      for (int i = 0; i != get_num_vectors(); ++i) data[start_loc + i] = 0.;
+    }
+    return;
+  }
+
+  std::vector<double> global_value(value);
+  switch (get_parallel_reduction()) {
+    case ParallelReduction::SUM:
+      comm_->SumAll(value.data(), global_value.data(), value.size());
+      break;
+    case ParallelReduction::MINIMUM:
+      comm_->MinAll(value.data(), global_value.data(), value.size() - 1);
+      break;
+    case ParallelReduction::MAXIMUM:
+      comm_->MaxAll(value.data(), global_value.data(), value.size() - 1);
+      break;
+    default:
+      AMANZI_ASSERT(false);
+      break;
+  }
+
+  UpdateGlobal(S, global_value, data, start_loc);
 }
 
 } // namespace Amanzi

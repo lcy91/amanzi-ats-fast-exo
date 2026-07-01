@@ -14,6 +14,7 @@
   Collection of Observations on an unstructured mesh.
 */
 
+#include <cstddef>
 #include <map>
 #include <memory>
 
@@ -25,6 +26,14 @@
 #include "State.hh"
 
 namespace Amanzi {
+
+namespace {
+struct BatchedObservable {
+  Teuchos::RCP<Observable> obs;
+  int start_loc;
+  std::size_t offset;
+};
+} // namespace
 
 UnstructuredObservations::UnstructuredObservations(Teuchos::ParameterList& plist)
   : IOEvent(plist),
@@ -128,9 +137,9 @@ UnstructuredObservations::MakeObservations(const Teuchos::Ptr<State>& S)
   if (time_integrated_) {
     if (dump_requested) {
       std::vector<double> observation(num_total_, Observable::nan);
+      UpdateObservations_(S, observation, false);
       int loc_start = 0;
       for (auto& obs : observables_) {
-        obs->Update(S, observation, loc_start);
         if (obs->is_time_integrated()) {
           for (int i = 0; i != obs->get_num_vectors(); ++i) {
             observation[loc_start + i] += integrated_observation_[loc_start + i];
@@ -144,12 +153,12 @@ UnstructuredObservations::MakeObservations(const Teuchos::Ptr<State>& S)
       if (write_) Write_(S->get_time() * time_unit_factor_, observation);
     } else {
       std::vector<double> observation(num_total_, Observable::nan);
+      UpdateObservations_(S, observation, true);
 
       // loop over all observables
       int loc_start = 0;
       for (auto& obs : observables_) {
         if (obs->is_time_integrated()) {
-          obs->Update(S, observation, loc_start);
           for (int i = 0; i != obs->get_num_vectors(); ++i) {
             integrated_observation_[loc_start + i] += observation[loc_start + i];
           }
@@ -159,17 +168,97 @@ UnstructuredObservations::MakeObservations(const Teuchos::Ptr<State>& S)
     }
   } else if (dump_requested) {
     std::vector<double> observation(num_total_, Observable::nan);
-
-    // loop over all observables
-    int loc_start = 0;
-    for (auto& obs : observables_) {
-      obs->Update(S, observation, loc_start);
-      loc_start += obs->get_num_vectors();
-    }
+    UpdateObservations_(S, observation, false);
 
     // write
     if (write_) Write_(S->get_time() * time_unit_factor_, observation);
   }
+}
+
+void
+UnstructuredObservations::UpdateObservations_(const Teuchos::Ptr<State>& S,
+                                              std::vector<double>& observation,
+                                              bool time_integrated_only)
+{
+  std::vector<double> sum_local, min_local, max_local;
+  std::vector<BatchedObservable> sum_obs, min_obs, max_obs;
+
+  auto append_local = [](std::vector<double>& local,
+                         std::vector<BatchedObservable>& obs_list,
+                         const Teuchos::RCP<Observable>& obs,
+                         int start_loc,
+                         const std::vector<double>& value) {
+    BatchedObservable item{ obs, start_loc, local.size() };
+    obs_list.emplace_back(item);
+    local.insert(local.end(), value.begin(), value.end());
+  };
+
+  int loc_start = 0;
+  for (auto& obs : observables_) {
+    bool update_this = !time_integrated_only || obs->is_time_integrated();
+    if (update_this) {
+      std::vector<double> local_value;
+      if (obs->UpdateLocal(S, local_value)) {
+        switch (obs->get_parallel_reduction()) {
+          case Observable::ParallelReduction::SUM:
+            append_local(sum_local, sum_obs, obs, loc_start, local_value);
+            break;
+          case Observable::ParallelReduction::MINIMUM:
+            append_local(min_local, min_obs, obs, loc_start, local_value);
+            break;
+          case Observable::ParallelReduction::MAXIMUM:
+            append_local(max_local, max_obs, obs, loc_start, local_value);
+            break;
+          default:
+            AMANZI_ASSERT(false);
+            break;
+        }
+      } else if (obs->is_time_integrated()) {
+        for (int i = 0; i != obs->get_num_vectors(); ++i) observation[loc_start + i] = 0.;
+      }
+    }
+    loc_start += obs->get_num_vectors();
+  }
+
+  auto finalize_sum = [&](std::vector<double>& local,
+                          const std::vector<BatchedObservable>& obs_list) {
+    if (local.empty()) return;
+    std::vector<double> global(local.size());
+    comm_->SumAll(local.data(), global.data(), local.size());
+    for (const auto& item : obs_list) {
+      int n = item.obs->get_reduction_size();
+      std::vector<double> value(global.begin() + item.offset, global.begin() + item.offset + n);
+      item.obs->UpdateGlobal(S, value, observation, item.start_loc);
+    }
+  };
+
+  auto finalize_min = [&](std::vector<double>& local,
+                          const std::vector<BatchedObservable>& obs_list) {
+    if (local.empty()) return;
+    std::vector<double> global(local.size());
+    comm_->MinAll(local.data(), global.data(), local.size());
+    for (const auto& item : obs_list) {
+      int n = item.obs->get_reduction_size();
+      std::vector<double> value(global.begin() + item.offset, global.begin() + item.offset + n);
+      item.obs->UpdateGlobal(S, value, observation, item.start_loc);
+    }
+  };
+
+  auto finalize_max = [&](std::vector<double>& local,
+                          const std::vector<BatchedObservable>& obs_list) {
+    if (local.empty()) return;
+    std::vector<double> global(local.size());
+    comm_->MaxAll(local.data(), global.data(), local.size());
+    for (const auto& item : obs_list) {
+      int n = item.obs->get_reduction_size();
+      std::vector<double> value(global.begin() + item.offset, global.begin() + item.offset + n);
+      item.obs->UpdateGlobal(S, value, observation, item.start_loc);
+    }
+  };
+
+  finalize_sum(sum_local, sum_obs);
+  finalize_min(min_local, min_obs);
+  finalize_max(max_local, max_obs);
 }
 
 
