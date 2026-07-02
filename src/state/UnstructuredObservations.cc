@@ -14,7 +14,11 @@
   Collection of Observations on an unstructured mesh.
 */
 
+#include <chrono>
 #include <cstddef>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 
@@ -28,11 +32,54 @@
 namespace Amanzi {
 
 namespace {
+using Clock = std::chrono::steady_clock;
+
 struct BatchedObservable {
   Teuchos::RCP<Observable> obs;
   int start_loc;
   std::size_t offset;
 };
+
+double
+ElapsedSeconds(const Clock::time_point& start)
+{
+  return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+bool
+EnvFlagEnabled(const char* name)
+{
+  const char* env = std::getenv(name);
+  if (env == nullptr) return false;
+
+  std::string value(env);
+  return !(value.empty() || value == "0" || value == "false" || value == "FALSE" ||
+           value == "off" || value == "OFF");
+}
+
+std::size_t
+EnvUnsigned(const char* name, std::size_t default_value)
+{
+  const char* env = std::getenv(name);
+  if (env == nullptr) return default_value;
+
+  char* end = nullptr;
+  unsigned long value = std::strtoul(env, &end, 10);
+  if (end == env) return default_value;
+  return static_cast<std::size_t>(value);
+}
+
+double
+EnvDouble(const char* name, double default_value)
+{
+  const char* env = std::getenv(name);
+  if (env == nullptr) return default_value;
+
+  char* end = nullptr;
+  double value = std::strtod(env, &end);
+  if (end == env) return default_value;
+  return value;
+}
 } // namespace
 
 UnstructuredObservations::UnstructuredObservations(Teuchos::ParameterList& plist)
@@ -41,7 +88,14 @@ UnstructuredObservations::UnstructuredObservations(Teuchos::ParameterList& plist
     num_total_(0),
     count_(0),
     time_integrated_(false),
-    observed_once_(false)
+    observed_once_(false),
+    timing_enabled_(EnvFlagEnabled("ATS_OBS_TIMING")),
+    timing_mpi_enabled_(EnvFlagEnabled("ATS_OBS_TIMING_MPI")),
+    timing_detail_enabled_(EnvFlagEnabled("ATS_OBS_TIMING_DETAIL")),
+    timing_detail_interval_(EnvUnsigned("ATS_OBS_TIMING_DETAIL_INTERVAL", 5000)),
+    timing_detail_slow_seconds_(EnvDouble("ATS_OBS_TIMING_SLOW_OBS_SECONDS", 1.0)),
+    timing_detail_progress_seconds_(EnvDouble("ATS_OBS_TIMING_PROGRESS_SECONDS", 15.0)),
+    timing_call_count_(0)
 {
   // file information
   filename_ = plist.get<std::string>("observation output filename");
@@ -108,10 +162,15 @@ UnstructuredObservations::MakeObservations(const Teuchos::Ptr<State>& S)
 {
   if (comm_ == Teuchos::null) return;
 
+  auto make_start = Clock::now();
+
   if (!observed_once_) {
     // final setup, open file handle, etc
+    auto phase_start = Clock::now();
     for (auto& obs : observables_) obs->FinalizeStructure(S);
+    PrintTiming_("finalize structure", ElapsedSeconds(phase_start), observables_.size());
 
+    phase_start = Clock::now();
     num_total_ = 0;
     for (const auto& obs : observables_) {
       int num_local = obs->get_num_vectors();
@@ -129,15 +188,22 @@ UnstructuredObservations::MakeObservations(const Teuchos::Ptr<State>& S)
     }
     integrated_observation_.resize(num_total_);
     observed_once_ = true;
+    PrintTiming_("count columns", ElapsedSeconds(phase_start), num_total_);
 
+    phase_start = Clock::now();
     if (write_) InitFile_(S);
+    PrintTiming_("init csv file", ElapsedSeconds(phase_start), num_total_);
   }
 
   bool dump_requested = DumpRequested(S->get_cycle(), S->get_time());
   if (time_integrated_) {
     if (dump_requested) {
       std::vector<double> observation(num_total_, Observable::nan);
+      auto phase_start = Clock::now();
       UpdateObservations_(S, observation, false);
+      PrintTiming_("update observations dump", ElapsedSeconds(phase_start), num_total_);
+
+      phase_start = Clock::now();
       int loc_start = 0;
       for (auto& obs : observables_) {
         if (obs->is_time_integrated()) {
@@ -148,14 +214,20 @@ UnstructuredObservations::MakeObservations(const Teuchos::Ptr<State>& S)
         }
         loc_start += obs->get_num_vectors();
       }
+      PrintTiming_("merge integrated observations", ElapsedSeconds(phase_start), num_total_);
 
       // write
+      phase_start = Clock::now();
       if (write_) Write_(S->get_time() * time_unit_factor_, observation);
+      PrintTiming_("write csv row", ElapsedSeconds(phase_start), num_total_);
     } else {
       std::vector<double> observation(num_total_, Observable::nan);
+      auto phase_start = Clock::now();
       UpdateObservations_(S, observation, true);
+      PrintTiming_("update observations integrated", ElapsedSeconds(phase_start), num_total_);
 
       // loop over all observables
+      phase_start = Clock::now();
       int loc_start = 0;
       for (auto& obs : observables_) {
         if (obs->is_time_integrated()) {
@@ -165,14 +237,21 @@ UnstructuredObservations::MakeObservations(const Teuchos::Ptr<State>& S)
         }
         loc_start += obs->get_num_vectors();
       }
+      PrintTiming_("accumulate integrated observations", ElapsedSeconds(phase_start), num_total_);
     }
   } else if (dump_requested) {
     std::vector<double> observation(num_total_, Observable::nan);
+    auto phase_start = Clock::now();
     UpdateObservations_(S, observation, false);
+    PrintTiming_("update observations dump", ElapsedSeconds(phase_start), num_total_);
 
     // write
+    phase_start = Clock::now();
     if (write_) Write_(S->get_time() * time_unit_factor_, observation);
+    PrintTiming_("write csv row", ElapsedSeconds(phase_start), num_total_);
   }
+
+  PrintTiming_("make observations total", ElapsedSeconds(make_start), num_total_);
 }
 
 void
@@ -180,6 +259,7 @@ UnstructuredObservations::UpdateObservations_(const Teuchos::Ptr<State>& S,
                                               std::vector<double>& observation,
                                               bool time_integrated_only)
 {
+  auto update_start = Clock::now();
   std::vector<double> sum_local, min_local, max_local;
   std::vector<BatchedObservable> sum_obs, min_obs, max_obs;
 
@@ -194,11 +274,63 @@ UnstructuredObservations::UpdateObservations_(const Teuchos::Ptr<State>& S,
   };
 
   int loc_start = 0;
+  auto local_start = Clock::now();
+  std::size_t local_index = 0;
+  std::size_t updated_count = 0;
+  std::size_t skipped_count = 0;
+  std::size_t local_value_count = 0;
+  double slowest_seconds = -std::numeric_limits<double>::infinity();
+  std::size_t slowest_index = 0;
+  Teuchos::RCP<Observable> slowest_obs;
+  double next_progress_seconds = timing_detail_progress_seconds_;
+
   for (auto& obs : observables_) {
     bool update_this = !time_integrated_only || obs->is_time_integrated();
     if (update_this) {
+      if (timing_detail_enabled_ && comm_->MyPID() == 0) {
+        double elapsed = ElapsedSeconds(local_start);
+        bool interval_report = timing_detail_interval_ > 0 && local_index > 0 &&
+                               local_index % timing_detail_interval_ == 0;
+        bool time_report = timing_detail_progress_seconds_ > 0. && elapsed >= next_progress_seconds;
+        if (interval_report || time_report) {
+          std::cout << "[obs][timing-detail] file=\"" << filename_
+                    << "\" phase=\"local progress\" call=" << timing_call_count_
+                    << " obs_index=" << local_index << "/" << observables_.size()
+                    << " elapsed=" << elapsed << " s next_obs=\"" << obs->get_name()
+                    << "\" variable=\"" << obs->get_variable() << "\" region=\""
+                    << obs->get_region() << "\" location=\"" << obs->get_location()
+                    << "\" reduction=\"" << obs->get_reduction() << "\"" << std::endl;
+          while (timing_detail_progress_seconds_ > 0. && elapsed >= next_progress_seconds) {
+            next_progress_seconds += timing_detail_progress_seconds_;
+          }
+        }
+      }
+
       std::vector<double> local_value;
-      if (obs->UpdateLocal(S, local_value)) {
+      auto obs_start = Clock::now();
+      bool updated = obs->UpdateLocal(S, local_value);
+      double obs_seconds = ElapsedSeconds(obs_start);
+
+      if (obs_seconds > slowest_seconds) {
+        slowest_seconds = obs_seconds;
+        slowest_index = local_index;
+        slowest_obs = obs;
+      }
+
+      if (timing_detail_enabled_ && obs_seconds >= timing_detail_slow_seconds_ &&
+          comm_->MyPID() == 0) {
+        std::cout << "[obs][timing-detail] file=\"" << filename_
+                  << "\" phase=\"slow observable local\" call=" << timing_call_count_
+                  << " obs_index=" << local_index << " seconds=" << obs_seconds
+                  << " vectors=" << obs->get_num_vectors() << " name=\"" << obs->get_name()
+                  << "\" variable=\"" << obs->get_variable() << "\" region=\""
+                  << obs->get_region() << "\" location=\"" << obs->get_location()
+                  << "\" reduction=\"" << obs->get_reduction() << "\"" << std::endl;
+      }
+
+      if (updated) {
+        ++updated_count;
+        local_value_count += local_value.size();
         switch (obs->get_parallel_reduction()) {
           case Observable::ParallelReduction::SUM:
             append_local(sum_local, sum_obs, obs, loc_start, local_value);
@@ -214,51 +346,119 @@ UnstructuredObservations::UpdateObservations_(const Teuchos::Ptr<State>& S,
             break;
         }
       } else if (obs->is_time_integrated()) {
+        ++skipped_count;
         for (int i = 0; i != obs->get_num_vectors(); ++i) observation[loc_start + i] = 0.;
       }
     }
     loc_start += obs->get_num_vectors();
+    ++local_index;
   }
+
+  if (timing_enabled_ && comm_->MyPID() == 0 && slowest_obs != Teuchos::null) {
+    std::cout << "[obs][timing] file=\"" << filename_
+              << "\" phase=\"local observable summary\" call=" << timing_call_count_
+              << " updated=" << updated_count << " skipped=" << skipped_count
+              << " local_values=" << local_value_count << " slowest=" << slowest_seconds
+              << " s slowest_index=" << slowest_index << " slowest_name=\""
+              << slowest_obs->get_name() << "\" slowest_variable=\"" << slowest_obs->get_variable()
+              << "\" slowest_region=\"" << slowest_obs->get_region() << "\" slowest_location=\""
+              << slowest_obs->get_location() << "\" slowest_reduction=\""
+              << slowest_obs->get_reduction() << "\"" << std::endl;
+  }
+  PrintTiming_("local observable evaluation",
+               ElapsedSeconds(local_start),
+               sum_obs.size() + min_obs.size() + max_obs.size());
 
   auto finalize_sum = [&](std::vector<double>& local,
                           const std::vector<BatchedObservable>& obs_list) {
     if (local.empty()) return;
     std::vector<double> global(local.size());
+    auto phase_start = Clock::now();
     comm_->SumAll(local.data(), global.data(), local.size());
+    PrintTiming_("mpi sum reductions", ElapsedSeconds(phase_start), local.size());
+
+    phase_start = Clock::now();
     for (const auto& item : obs_list) {
       int n = item.obs->get_reduction_size();
       std::vector<double> value(global.begin() + item.offset, global.begin() + item.offset + n);
       item.obs->UpdateGlobal(S, value, observation, item.start_loc);
     }
+    PrintTiming_("sum reduction postprocess", ElapsedSeconds(phase_start), obs_list.size());
   };
 
   auto finalize_min = [&](std::vector<double>& local,
                           const std::vector<BatchedObservable>& obs_list) {
     if (local.empty()) return;
     std::vector<double> global(local.size());
+    auto phase_start = Clock::now();
     comm_->MinAll(local.data(), global.data(), local.size());
+    PrintTiming_("mpi min reductions", ElapsedSeconds(phase_start), local.size());
+
+    phase_start = Clock::now();
     for (const auto& item : obs_list) {
       int n = item.obs->get_reduction_size();
       std::vector<double> value(global.begin() + item.offset, global.begin() + item.offset + n);
       item.obs->UpdateGlobal(S, value, observation, item.start_loc);
     }
+    PrintTiming_("min reduction postprocess", ElapsedSeconds(phase_start), obs_list.size());
   };
 
   auto finalize_max = [&](std::vector<double>& local,
                           const std::vector<BatchedObservable>& obs_list) {
     if (local.empty()) return;
     std::vector<double> global(local.size());
+    auto phase_start = Clock::now();
     comm_->MaxAll(local.data(), global.data(), local.size());
+    PrintTiming_("mpi max reductions", ElapsedSeconds(phase_start), local.size());
+
+    phase_start = Clock::now();
     for (const auto& item : obs_list) {
       int n = item.obs->get_reduction_size();
       std::vector<double> value(global.begin() + item.offset, global.begin() + item.offset + n);
       item.obs->UpdateGlobal(S, value, observation, item.start_loc);
     }
+    PrintTiming_("max reduction postprocess", ElapsedSeconds(phase_start), obs_list.size());
   };
 
   finalize_sum(sum_local, sum_obs);
   finalize_min(min_local, min_obs);
   finalize_max(max_local, max_obs);
+
+  PrintTiming_("update observations total", ElapsedSeconds(update_start), num_total_);
+}
+
+
+void
+UnstructuredObservations::PrintTiming_(const std::string& phase,
+                                       double seconds,
+                                       std::size_t size)
+{
+  if (!timing_enabled_ || comm_ == Teuchos::null) return;
+
+  if (timing_mpi_enabled_) {
+    double min_seconds = 0.;
+    double max_seconds = 0.;
+    double sum_seconds = 0.;
+    comm_->MinAll(&seconds, &min_seconds, 1);
+    comm_->MaxAll(&seconds, &max_seconds, 1);
+    comm_->SumAll(&seconds, &sum_seconds, 1);
+
+    double local_size = static_cast<double>(size);
+    double max_size = 0.;
+    comm_->MaxAll(&local_size, &max_size, 1);
+
+    if (comm_->MyPID() == 0) {
+      std::cout << "[obs][timing] file=\"" << filename_ << "\" phase=\"" << phase
+                << "\" call=" << timing_call_count_ << " min/mean/max="
+                << min_seconds << "/" << sum_seconds / comm_->NumProc() << "/" << max_seconds
+                << " s size_max=" << max_size << std::endl;
+    }
+  } else if (comm_->MyPID() == 0) {
+    std::cout << "[obs][timing] file=\"" << filename_ << "\" phase=\"" << phase
+              << "\" call=" << timing_call_count_ << " rank0=" << seconds
+              << " s size=" << size << std::endl;
+  }
+  ++timing_call_count_;
 }
 
 

@@ -16,6 +16,7 @@ This class calculates the actual observation value.
 #include <cmath>
 #include <string>
 #include <algorithm>
+#include <cstdlib>
 #include <regex>
 
 #include "mpi.h"
@@ -56,12 +57,29 @@ ObservableMax(double a, double b, double vol)
   return std::max(a, b);
 }
 
+bool
+EnvFlagEnabledByDefault(const char* name)
+{
+  const char* env = std::getenv(name);
+  if (env == nullptr) return true;
+
+  std::string value(env);
+  return !(value.empty() || value == "0" || value == "false" || value == "FALSE" ||
+           value == "off" || value == "OFF");
+}
+
 } // namespace Impl
 
 const double Observable::nan = std::numeric_limits<double>::quiet_NaN();
 
 Observable::Observable(Teuchos::ParameterList& plist)
-  : comm_(Teuchos::null), old_time_(nan), has_eval_(false), has_data_(false)
+  : comm_(Teuchos::null),
+    old_time_(nan),
+    has_eval_(false),
+    has_data_(false),
+    geometry_cache_enabled_(Impl::EnvFlagEnabledByDefault("ATS_OBS_CACHE_GEOMETRY")),
+    geometry_cache_valid_(false),
+    geometry_cache_entity_(AmanziMesh::Entity_kind::CELL)
 {
   // process the spec
   name_ = Keys::cleanPListName(plist.name());
@@ -279,6 +297,117 @@ Observable::get_parallel_reduction() const
 }
 
 
+void
+Observable::BuildGeometryCache_(const Teuchos::RCP<const AmanziMesh::Mesh>& mesh,
+                                AmanziMesh::Entity_kind entity)
+{
+  geometry_cache_ids_.clear();
+  geometry_cache_weights_.clear();
+  geometry_cache_signs_.clear();
+  geometry_cache_entity_ = entity;
+
+  auto ids = mesh->getSetEntities(region_, entity, AmanziMesh::Parallel_kind::OWNED);
+  geometry_cache_ids_.reserve(ids.size());
+  geometry_cache_weights_.reserve(ids.size());
+  geometry_cache_signs_.reserve(ids.size());
+
+  std::vector<AmanziMesh::Entity_ID> flux_normalize_cells;
+  if (entity == AmanziMesh::Entity_kind::FACE && flux_normalize_ && !direction_.get() &&
+      !flux_normalize_region_.empty()) {
+    auto cell_ids = mesh->getSetEntities(flux_normalize_region_,
+                                         AmanziMesh::Entity_kind::CELL,
+                                         AmanziMesh::Parallel_kind::ALL);
+    flux_normalize_cells.reserve(cell_ids.size());
+    for (auto id : cell_ids) flux_normalize_cells.emplace_back(id);
+  }
+
+  for (auto id : ids) {
+    double weight = 1.;
+    double sign = 1.;
+
+    if (entity == AmanziMesh::Entity_kind::CELL) {
+      weight = mesh->getCellVolume(id);
+
+    } else if (entity == AmanziMesh::Entity_kind::FACE) {
+      weight = mesh->getFaceArea(id);
+
+      if (flux_normalize_) {
+        if (direction_.get()) {
+          AmanziGeometry::Point normal = mesh->getFaceNormal(id);
+          sign = (normal * (*direction_)) / AmanziGeometry::norm(normal);
+
+        } else if (!flux_normalize_region_.empty()) {
+          auto cells = mesh->getFaceCells(id);
+          AmanziMesh::Entity_ID c = -1;
+          for (const auto& cc : cells) {
+            if (std::find(flux_normalize_cells.begin(), flux_normalize_cells.end(), cc) !=
+                flux_normalize_cells.end()) {
+              c = cc;
+              break;
+            }
+          }
+          if (c < 0) {
+            Errors::Message msg;
+            msg << "Observeable on face region \"" << region_
+                << "\" flux normalized relative to volumetric region \"" << flux_normalize_region_
+                << "\" but face " << mesh->getMap(AmanziMesh::Entity_kind::FACE, true).GID(id)
+                << " does not border the volume region.";
+            Exceptions::amanzi_throw(msg);
+          }
+
+          auto [faces, dirs] = mesh->getCellFacesAndDirections(c);
+          int i = std::find(faces.begin(), faces.end(), id) - faces.begin();
+          sign = dirs[i];
+
+        } else {
+          auto cells = mesh->getFaceCells(id);
+          auto [faces, dirs] = mesh->getCellFacesAndDirections(cells[0]);
+          int i = std::find(faces.begin(), faces.end(), id) - faces.begin();
+          sign = dirs[i];
+        }
+      }
+    }
+
+    geometry_cache_ids_.emplace_back(id);
+    geometry_cache_weights_.emplace_back(weight);
+    geometry_cache_signs_.emplace_back(sign);
+  }
+
+  geometry_cache_valid_ = true;
+}
+
+
+void
+Observable::AccumulateCachedVector_(const Epetra_MultiVector& subvec,
+                                    AmanziMesh::Entity_kind entity,
+                                    std::vector<double>& value)
+{
+  for (std::size_t n = 0; n != geometry_cache_ids_.size(); ++n) {
+    auto id = geometry_cache_ids_[n];
+    double weight = geometry_cache_weights_[n];
+    double sign = geometry_cache_signs_[n];
+
+    if (dof_ < 0) {
+      for (int i = 0; i != get_num_vectors(); ++i) {
+        double val = sign * subvec[i][id];
+        if (modifier_) val = (*modifier_)(std::vector<double>(1, val));
+        value[i] = (*reducer_)(value[i], val, weight);
+      }
+    } else {
+      double val = sign * subvec[dof_][id];
+      if (modifier_) val = (*modifier_)(std::vector<double>(1, val));
+      value[0] = (*reducer_)(value[0], val, weight);
+    }
+
+    if (entity == AmanziMesh::Entity_kind::FACE) {
+      value[get_num_vectors()] += std::abs(weight);
+    } else {
+      value[get_num_vectors()] += weight;
+    }
+  }
+}
+
+
 bool
 Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value)
 {
@@ -320,10 +449,16 @@ Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value
     AmanziMesh::Entity_kind entity = AmanziMesh::createEntityKind(location_);
 
     // get the vector component
-    auto ids = mesh->getSetEntities(region_, entity, AmanziMesh::Parallel_kind::OWNED);
     const Epetra_MultiVector& subvec = *vec.ViewComponent(location_, false);
 
-    if (entity == AmanziMesh::Entity_kind::CELL) {
+    if (geometry_cache_enabled_) {
+      if (!geometry_cache_valid_ || geometry_cache_entity_ != entity) {
+        BuildGeometryCache_(mesh, entity);
+      }
+      AccumulateCachedVector_(subvec, entity, value);
+
+    } else if (entity == AmanziMesh::Entity_kind::CELL) {
+      auto ids = mesh->getSetEntities(region_, entity, AmanziMesh::Parallel_kind::OWNED);
       for (auto id : ids) {
         double vol = mesh->getCellVolume(id);
 
@@ -341,6 +476,7 @@ Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value
         value[get_num_vectors()] += vol;
       }
     } else if (entity == AmanziMesh::Entity_kind::FACE) {
+      auto ids = mesh->getSetEntities(region_, entity, AmanziMesh::Parallel_kind::OWNED);
       AmanziMesh::cEntity_ID_View flux_normalize_cells;
       if (flux_normalize_ && !direction_.get() && !flux_normalize_region_.empty()) {
         flux_normalize_cells = mesh->getSetEntities(flux_normalize_region_,
@@ -409,6 +545,7 @@ Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value
         value[get_num_vectors()] += std::abs(vol);
       }
     } else if (entity == AmanziMesh::Entity_kind::NODE) {
+      auto ids = mesh->getSetEntities(region_, entity, AmanziMesh::Parallel_kind::OWNED);
       for (auto id : ids) {
         double vol = 1.0;
 

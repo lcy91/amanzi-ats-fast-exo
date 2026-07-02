@@ -42,6 +42,8 @@ observed in this file.
 #ifndef AMANZI_UNSTRUCTURED_OBSERVATIONS_HH_
 #define AMANZI_UNSTRUCTURED_OBSERVATIONS_HH_
 
+#include <cstddef>
+
 #include "Teuchos_ParameterList.hpp"
 #include "Teuchos_Array.hpp"
 
@@ -68,6 +70,7 @@ class UnstructuredObservations : public Utils::IOEvent {
                            std::vector<double>& observation,
                            bool time_integrated_only);
   void Write_(double time, const std::vector<double>& obs);
+  void PrintTiming_(const std::string& phase, double seconds, std::size_t size = 0);
 
  private:
   std::string writing_domain_;
@@ -84,6 +87,13 @@ class UnstructuredObservations : public Utils::IOEvent {
   bool time_integrated_;
   std::vector<double> integrated_observation_;
   bool observed_once_;
+  bool timing_enabled_;
+  bool timing_mpi_enabled_;
+  bool timing_detail_enabled_;
+  std::size_t timing_detail_interval_;
+  double timing_detail_slow_seconds_;
+  double timing_detail_progress_seconds_;
+  std::size_t timing_call_count_;
 
   double time_unit_factor_;
   std::string time_unit_;

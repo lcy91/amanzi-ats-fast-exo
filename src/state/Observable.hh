@@ -109,7 +109,10 @@ variable and/or mesh do not exist on this process.
 #include "Point.hh"
 #include "Function.hh"
 #include "MeshDefs.hh"
+#include "Mesh.hh"
 #include "IOEvent.hh"
+
+class Epetra_MultiVector;
 
 namespace Amanzi {
 
@@ -160,6 +163,12 @@ class Observable {
   void Update(const Teuchos::Ptr<State>& S, std::vector<double>& data, int start_loc);
 
  protected:
+  void BuildGeometryCache_(const Teuchos::RCP<const AmanziMesh::Mesh>& mesh,
+                           AmanziMesh::Entity_kind entity);
+  void AccumulateCachedVector_(const Epetra_MultiVector& subvec,
+                               AmanziMesh::Entity_kind entity,
+                               std::vector<double>& value);
+
   Comm_ptr_type comm_;
 
   bool flux_normalize_;
@@ -184,6 +193,13 @@ class Observable {
 
   Teuchos::RCP<Function> modifier_;
   std::string modifier_str_;
+
+  bool geometry_cache_enabled_;
+  bool geometry_cache_valid_;
+  AmanziMesh::Entity_kind geometry_cache_entity_;
+  std::vector<AmanziMesh::Entity_ID> geometry_cache_ids_;
+  std::vector<double> geometry_cache_weights_;
+  std::vector<double> geometry_cache_signs_;
 };
 
 
