@@ -173,8 +173,12 @@ MeshCache<MEM>::getSetEntities(const std::string& region_name,
       Exceptions::amanzi_throw(msg);
     }
 
-    auto this_on_host = onMemSpace<MemSpace_kind::HOST>(*this);
-    sets_[key_all] = asDualView(resolveMeshSet(*region, kind, Parallel_kind::ALL, this_on_host));
+    if constexpr (MEM == MemSpace_kind::HOST) {
+      sets_[key_all] = asDualView(resolveMeshSet(*region, kind, Parallel_kind::ALL, *this));
+    } else {
+      auto this_on_host = onMemSpace<MemSpace_kind::HOST>(*this);
+      sets_[key_all] = asDualView(resolveMeshSet(*region, kind, Parallel_kind::ALL, this_on_host));
+    }
     check_new = true;
   }
 
@@ -238,9 +242,14 @@ MeshCache<MEM>::getSetEntitiesAndVolumeFractions(const std::string& region_name,
     }
 
     Double_View vol_fracs_list;
-    const MeshCache<MemSpace_kind::HOST> this_on_host = onMemSpace<MemSpace_kind::HOST>(*this);
-    sets_[key] =
-      asDualView(resolveMeshSetVolumeFractions(*region, kind, ptype, vol_fracs_list, this_on_host));
+    if constexpr (MEM == MemSpace_kind::HOST) {
+      sets_[key] =
+        asDualView(resolveMeshSetVolumeFractions(*region, kind, ptype, vol_fracs_list, *this));
+    } else {
+      const MeshCache<MemSpace_kind::HOST> this_on_host = onMemSpace<MemSpace_kind::HOST>(*this);
+      sets_[key] =
+        asDualView(resolveMeshSetVolumeFractions(*region, kind, ptype, vol_fracs_list, this_on_host));
+    }
     set_vol_fracs_[key] = asDualView<double>(vol_fracs_list);
   }
   return Kokkos::pair(view<MEM>(sets_.at(key)), view<MEM>(set_vol_fracs_.at(key)));

@@ -314,17 +314,18 @@ Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value
     // vector field
     const auto& vec = S->GetRecord(variable_, tag_).Get<CompositeVector>();
     AMANZI_ASSERT(vec.HasComponent(location_));
+    auto mesh = vec.Mesh();
 
     // get the region
     AmanziMesh::Entity_kind entity = AmanziMesh::createEntityKind(location_);
 
     // get the vector component
-    auto ids = vec.Mesh()->getSetEntities(region_, entity, AmanziMesh::Parallel_kind::OWNED);
+    auto ids = mesh->getSetEntities(region_, entity, AmanziMesh::Parallel_kind::OWNED);
     const Epetra_MultiVector& subvec = *vec.ViewComponent(location_, false);
 
     if (entity == AmanziMesh::Entity_kind::CELL) {
       for (auto id : ids) {
-        double vol = vec.Mesh()->getCellVolume(id);
+        double vol = mesh->getCellVolume(id);
 
         if (dof_ < 0) {
           for (int i = 0; i != get_num_vectors(); ++i) {
@@ -340,28 +341,31 @@ Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value
         value[get_num_vectors()] += vol;
       }
     } else if (entity == AmanziMesh::Entity_kind::FACE) {
+      AmanziMesh::cEntity_ID_View flux_normalize_cells;
+      if (flux_normalize_ && !direction_.get() && !flux_normalize_region_.empty()) {
+        flux_normalize_cells = mesh->getSetEntities(flux_normalize_region_,
+                                                    AmanziMesh::Entity_kind::CELL,
+                                                    AmanziMesh::Parallel_kind::ALL);
+      }
+
       for (auto id : ids) {
-        double vol = vec.Mesh()->getFaceArea(id);
+        double vol = mesh->getFaceArea(id);
 
         // hack to orient flux to outward-normal along a boundary only
         double sign = 1;
         if (flux_normalize_) {
           if (direction_.get()) {
             // normalize to the provided vector
-            AmanziGeometry::Point normal = vec.Mesh()->getFaceNormal(id);
+            AmanziGeometry::Point normal = mesh->getFaceNormal(id);
             sign = (normal * (*direction_)) / AmanziGeometry::norm(normal);
 
           } else if (!flux_normalize_region_.empty()) {
-            // normalize to outward normal relative to a volumetric region
-            auto vol_cells = vec.Mesh()->getSetEntities(flux_normalize_region_,
-                                                        AmanziMesh::Entity_kind::CELL,
-                                                        AmanziMesh::Parallel_kind::ALL);
-
             // which cell of the face is "inside" the volume
-            auto cells = vec.Mesh()->getFaceCells(id);
+            auto cells = mesh->getFaceCells(id);
             AmanziMesh::Entity_ID c = -1;
             for (const auto& cc : cells) {
-              if (std::find(vol_cells.begin(), vol_cells.end(), cc) != vol_cells.end()) {
+              if (std::find(flux_normalize_cells.begin(), flux_normalize_cells.end(), cc) !=
+                  flux_normalize_cells.end()) {
                 c = cc;
                 break;
               }
@@ -371,21 +375,21 @@ Observable::UpdateLocal(const Teuchos::Ptr<State>& S, std::vector<double>& value
               msg << "Observeable on face region \"" << region_
                   << "\" flux normalized relative to volumetric region \"" << flux_normalize_region_
                   << "\" but face "
-                  << vec.Mesh()->getMap(AmanziMesh::Entity_kind::FACE, true).GID(id)
+                  << mesh->getMap(AmanziMesh::Entity_kind::FACE, true).GID(id)
                   << " does not border the volume region.";
               Exceptions::amanzi_throw(msg);
             }
 
             // normalize with respect to that cell's direction
-            auto [faces, dirs] = vec.Mesh()->getCellFacesAndDirections(c);
+            auto [faces, dirs] = mesh->getCellFacesAndDirections(c);
             int i = std::find(faces.begin(), faces.end(), id) - faces.begin();
 
             sign = dirs[i];
 
           } else {
             // normalize to outward normal
-            auto cells = vec.Mesh()->getFaceCells(id);
-            auto [faces, dirs] = vec.Mesh()->getCellFacesAndDirections(cells[0]);
+            auto cells = mesh->getFaceCells(id);
+            auto [faces, dirs] = mesh->getCellFacesAndDirections(cells[0]);
             int i = std::find(faces.begin(), faces.end(), id) - faces.begin();
             sign = dirs[i];
           }
